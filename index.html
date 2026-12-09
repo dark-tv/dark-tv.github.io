@@ -116,10 +116,21 @@
     <div id="msg" class="msg"></div>
   </div>
 
+  <div class="card">
+    <h2 data-t="tokenT">Mémoire pour les TV éteintes</h2>
+    <p><small data-t="tokenH">Colle ton jeton GitHub (darktv-playlists). Il reste uniquement dans ce navigateur. Sans lui, un changement n'arrive qu'à une TV allumée ou allumée dans les 12 dernières heures.</small></p>
+    <input id="tokenIn" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="github_pat_…">
+    <button class="sec" id="tokenSave" data-t="tokenSave">Enregistrer le jeton</button>
+    <div id="tokenMsg" class="msg"></div>
+  </div>
+
   <p><small data-t="privacy">Tout est chiffré sur ton téléphone avec le code de la TV : le relais (ntfy.sh) ne voit jamais tes identifiants, et les mots de passe ne quittent jamais la TV. DARK TV doit être ouverte sur la TV pour répondre.</small></p>
 </main>
 <script>
 const EN = {
+  queued:"Saved ✓ The TV is off or closed: it will apply this the next time DARK TV starts.", queuedNote:" Also kept for the TV's next start.",
+  tokenT:"Memory for TVs that are off", tokenH:"Paste your GitHub token (darktv-playlists). It stays in this browser only. Without it, a change only reaches a TV that is on or was on in the last 12 hours.",
+  tokenSave:"Save the token", tokenSaved:"Token saved in this browser ✓", tokenCleared:"Token removed.", noToken:"No token: changes for a TV that is off may be lost after 12 hours.", cached:"The TV is off: this is the last list known. Your changes will apply at its next start.",
   saveOrder:"Save this new order on the TV", orderSaved:"Order saved on the TV ✓", up:"Move up", down:"Move down", oldApp:"The TV did not apply the order: update DARK TV on it.",
   intro:"Manage a TV wherever it is: its playlists, adding a playlist, API keys and backups. The code is on the TV in Settings → Remote management (phone).",
   code:"TV code", tvPlaylists:"The TV's playlists", refresh:"Refresh the list", name:"Name", pass:"Password", keepPass:"Leave empty to keep the current one",
@@ -139,6 +150,9 @@ const EN = {
   show:"Show on the TV", liveW:"Live TV", moviesW:"Movies", seriesC:"Series", useNone:"Tick at least Live TV, Movies or Series.", off:"off", films:"films", seriesW:"series", channelsW:"channels", portalW:"Portal address", macW:"MAC address", serverW:"Server address", userW:"Username", m3uW:"Playlist URL (M3U)"
 };
 const FR = {
+  queued:"Enregistré ✓ La TV est éteinte ou fermée : elle l'appliquera au prochain démarrage de DARK TV.", queuedNote:" Gardé aussi pour le prochain démarrage de la TV.",
+  tokenT:"Mémoire pour les TV éteintes", tokenH:"Colle ton jeton GitHub (darktv-playlists). Il reste uniquement dans ce navigateur. Sans lui, un changement n'arrive qu'à une TV allumée ou allumée dans les 12 dernières heures.",
+  tokenSave:"Enregistrer le jeton", tokenSaved:"Jeton enregistré dans ce navigateur ✓", tokenCleared:"Jeton supprimé.", noToken:"Pas de jeton : un changement pour une TV éteinte peut être perdu après 12 heures.", cached:"La TV est éteinte : voici la dernière liste connue. Tes changements s'appliqueront à son prochain démarrage.",
   orderSaved:"Ordre enregistré sur la TV ✓", up:"Monter", down:"Descendre", oldApp:"La TV n'a pas appliqué l'ordre : mets DARK TV à jour dessus.",
   badCode:"Tape le code de 8 caractères affiché sur la TV.", missing:"Remplis l'adresse (ou une clé, ou choisis un fichier).",
   sending:"Envoi…", sent:"Envoyé ✓ La TV affiche un message à la réception.", failed:"Échec de l'envoi – vérifie la connexion et réessaie.",
@@ -205,7 +219,9 @@ async function fromTv(code) {
 const rid = () => Math.random().toString(36).slice(2, 10);
 /** Sends a request and waits for the TV's answer carrying the same id. */
 async function ask(code, payload, kind, seconds = 45) {
-  const id = rid();
+  const id = payload.rid || rid();
+  lastQueued = false;
+  if (MUT.has(payload.kind)) { try { lastQueued = (await queueAdd(code, { ...payload, rid: id })) === "ok"; } catch (e) { lastQueued = false; } }
   await sendToTv(code, { ...payload, rid: id });
   for (let i = 0; i < seconds / 3; i++) {
     await new Promise(r => setTimeout(r, 3000));
@@ -215,10 +231,66 @@ async function ask(code, payload, kind, seconds = 45) {
   return null;
 }
 
+/* ---------- durable queue in GitHub (darktv-data): applied at the TV's next start ---------- */
+const QREPO = "Rashmod78/darktv-data";
+const MUT = new Set(["playlist", "edit", "remove", "order", "keys"]);
+const tokenOf = () => { try { return localStorage.getItem("darktvToken") || ""; } catch (e) { return ""; } };
+async function qName(code) {
+  const h = await sha256("darktv-queue:" + norm(code));
+  return Array.from(h).map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+/* Slow key (60 000 turns): the 8-character code is short, and this file is public */
+async function qKey(code) {
+  const base = await crypto.subtle.importKey("raw", enc.encode("darktv-queue-key:" + norm(code)), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt: enc.encode("darktv-queue-salt"), iterations: 60000, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+}
+async function qEncrypt(code, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await qKey(code), enc.encode(text)));
+  const all = new Uint8Array(12 + ct.length); all.set(iv); all.set(ct, 12);
+  let bin = ""; all.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin);
+}
+/** "ok" saved in GitHub, "notoken" no token set; throws when GitHub refuses. */
+async function queueAdd(code, payload) {
+  const tk = tokenOf();
+  if (!tk) return "notoken";
+  const url = "https://api.github.com/repos/" + QREPO + "/contents/q/" + await qName(code) + ".json";
+  const h = { Authorization: "Bearer " + tk, Accept: "application/vnd.github+json" };
+  const cipher = await qEncrypt(code, JSON.stringify({ ...payload, t: Math.floor(Date.now() / 1000) }));
+  for (let i = 0; i < 3; i++) {
+    let sha, doc = { v: 1, items: [] };
+    const g = await fetch(url, { headers: h, cache: "no-store" });
+    if (g.ok) {
+      const j = await g.json();
+      sha = j.sha;
+      doc = JSON.parse(atob(j.content.replace(/\n/g, "")));
+    } else if (g.status !== 404) throw new Error("github " + g.status);
+    const n = (doc.items.length ? doc.items[doc.items.length - 1].n : 0) + 1;
+    doc.items.push({ n, c: cipher });
+    doc.items = doc.items.slice(-40);
+    const body = { message: "queue", content: btoa(JSON.stringify(doc)) };
+    if (sha) body.sha = sha;
+    const p = await fetch(url, { method: "PUT", headers: h, body: JSON.stringify(body) });
+    if (p.ok) return "ok";
+    if (p.status !== 409 && p.status !== 422) throw new Error("github " + p.status);
+  }
+  throw new Error("github busy");
+}
+let lastQueued = false;
+$("tokenSave").onclick = () => {
+  const v = $("tokenIn").value.trim();
+  try { if (v) localStorage.setItem("darktvToken", v); else localStorage.removeItem("darktvToken"); } catch (e) {}
+  $("tokenIn").value = "";
+  show("tokenMsg", v ? t("tokenSaved") : t("tokenCleared"), "ok");
+};
+if (!tokenOf()) show("tokenMsg", t("noToken"), "wait");
+
 /* ---------- the TV's playlists ---------- */
 const codeInput = $("code");
 let playlists = [], editing = null, connectedCode = "", tvOrder = "";
 function render(snap) {
+  try { localStorage.setItem("darktvSnap:" + norm(val("code")), JSON.stringify(snap)); } catch (e) {}
   playlists = snap.playlists || [];
   tvOrder = playlists.map(p => String(p.id)).join();
   $("tvPart").classList.remove("hidden");
@@ -268,7 +340,11 @@ async function connect(force) {
     if (old.length) { render(old[old.length - 1]); show("connMsg", t("lastKnown"), "wait"); }
     const snap = await ask(code, { kind: "hello" }, "snapshot");
     if (snap) { render(snap); show("connMsg", t("connected"), "ok"); }
-    else show("connMsg", t("noAnswer"), "err");
+    else {
+      let cached = null;
+      try { cached = JSON.parse(localStorage.getItem("darktvSnap:" + norm(code)) || "null"); } catch (e) {}
+      if (cached) { render(cached); show("connMsg", t("cached"), "wait"); } else show("connMsg", t("noAnswer"), "err");
+    }
   } catch (e) { show("connMsg", t("failed"), "err"); }
 }
 $("refresh").onclick = () => connect(true);
@@ -277,7 +353,7 @@ $("saveOrder").onclick = async () => {
   show("orderMsg", t("sending"), "wait");
   try {
     const snap = await ask(val("code"), { kind: "order", ids }, "snapshot");
-    if (!snap) return show("orderMsg", t("oldApp"), "err");
+    if (!snap) return show("orderMsg", lastQueued ? t("queued") : t("oldApp"), lastQueued ? "ok" : "err");
     render(snap);
     show("orderMsg", t("orderSaved"), "ok");
   } catch (e) { show("orderMsg", t("failed"), "err"); }
@@ -292,7 +368,7 @@ $("saveEdit").onclick = async () => {
   show("editMsg", t("sending"), "wait");
   try {
     const snap = await ask(code, payload, "snapshot");
-    if (snap) { render(snap); show("editMsg", t("saved"), "ok"); } else show("editMsg", t("noAnswer"), "err");
+    if (snap) { render(snap); show("editMsg", t("saved"), "ok"); } else show("editMsg", lastQueued ? t("queued") : t("noAnswer"), lastQueued ? "ok" : "err");
   } catch (e) { show("editMsg", t("failed"), "err"); }
 };
 $("delete").onclick = async () => {
@@ -301,7 +377,7 @@ $("delete").onclick = async () => {
   try {
     const snap = await ask(val("code"), { kind: "remove", id: editing.id }, "snapshot");
     if (snap) { render(snap); editing = null; $("editCard").classList.add("hidden"); show("connMsg", t("deleted"), "ok"); }
-    else show("editMsg", t("noAnswer"), "err");
+    else show("editMsg", lastQueued ? t("queued") : t("noAnswer"), lastQueued ? "ok" : "err");
   } catch (e) { show("editMsg", t("failed"), "err"); }
 };
 
@@ -362,8 +438,11 @@ $("send").onclick = async () => {
   }
   show("msg", t("sending"), "wait");
   try {
+    payload.rid = rid();
+    let q = "";
+    if (MUT.has(payload.kind)) { try { q = await queueAdd(code, payload); } catch (e) { q = ""; } }
     await sendToTv(code, payload);
-    show("msg", t("sent"), "ok");
+    show("msg", t("sent") + (q === "ok" ? t("queuedNote") : ""), "ok");
     if (payload.kind === "playlist" || payload.kind === "backup") setTimeout(() => connect(true), 8000);
   } catch (e) { show("msg", t("failed"), "err"); }
 };
